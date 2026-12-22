@@ -5,6 +5,7 @@ A Model Context Protocol (MCP) server built with FastMCP for interacting with Go
 """
 
 import base64
+from datetime import date, datetime
 import logging
 import os
 import sys
@@ -410,6 +411,362 @@ def filter_sheet_data(spreadsheet_id: str,
         'match_count': len(filtered_rows) - 1,
         'filtered_values': filtered_rows
     }
+
+
+def _is_cell_uncolored(cell: Optional[Dict[str, Any]], white_threshold: float = 0.98) -> bool:
+    """Return True if a Google Sheets cell has no fill or a white background."""
+    if not cell:
+        return True
+    eff = cell.get('effectiveFormat')
+    if not eff:
+        return True
+
+    color_style = eff.get('backgroundColorStyle')
+    if color_style:
+        theme_color = color_style.get('themeColor')
+        if theme_color:
+            return theme_color == 'BACKGROUND'
+        if 'rgbColor' in color_style:
+            rgb = color_style['rgbColor'] or {}
+            return (
+                float(rgb.get('red', 0.0)) >= white_threshold
+                and float(rgb.get('green', 0.0)) >= white_threshold
+                and float(rgb.get('blue', 0.0)) >= white_threshold
+            )
+        return True
+
+    bg = eff.get('backgroundColor')
+    if bg is None:
+        return True
+    return (
+        float(bg.get('red', 0.0)) >= white_threshold
+        and float(bg.get('green', 0.0)) >= white_threshold
+        and float(bg.get('blue', 0.0)) >= white_threshold
+    )
+
+
+def _parse_date(value: Any) -> Optional[date]:
+    """Parse common date string formats (DD/MM/YYYY, YYYY-MM-DD, etc.)."""
+    if not value:
+        return None
+    text = str(value).strip()
+    for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _group_consecutive_rows(entries: List[tuple[int, str]]) -> List[str]:
+    """Collapse consecutive (row_num, label) pairs into compact range strings."""
+    if not entries:
+        return []
+    groups: List[str] = []
+    start_row, start_label = entries[0]
+    prev_row, prev_label = start_row, start_label
+    count = 1
+
+    for row_num, label in entries[1:]:
+        if row_num == prev_row + 1:
+            prev_row, prev_label = row_num, label
+            count += 1
+        else:
+            if count == 1:
+                groups.append(start_label)
+            else:
+                groups.append(f"{start_label} -> {prev_label} ({count})")
+            start_row, start_label = row_num, label
+            prev_row, prev_label = row_num, label
+            count = 1
+
+    if count == 1:
+        groups.append(start_label)
+    else:
+        groups.append(f"{start_label} -> {prev_label} ({count})")
+    return groups
+
+
+def _is_cell_available(cell: Optional[Dict[str, Any]], white_threshold: float = 0.98) -> bool:
+    """Return True if a cell is both uncolored (white/no-fill) and has no booking text."""
+    if not cell:
+        return True
+    if str(cell.get('formattedValue', '')).strip():
+        return False
+    return _is_cell_uncolored(cell, white_threshold=white_threshold)
+
+
+def _detect_header_row(sheets_service: Any,
+                       spreadsheet_id: str,
+                       sheet_name: str,
+                       date_col_idx: int,
+                       header_row: Optional[int] = None) -> tuple[int, List[str]]:
+    """Find the header row (1-based) and normalized headers.
+
+    When header_row is None, inspects rows 1..5 to automatically locate the row
+    containing 'NGÀY' / 'DATE' in date_col_idx (handling both row-1 and row-2 layouts).
+    """
+    if header_row is not None and header_row > 0:
+        header_res = sheets_service.spreadsheets().values().get(
+            spreadsheetId=spreadsheet_id,
+            range=f"{sheet_name}!{header_row}:{header_row}"
+        ).execute()
+        rows = header_res.get('values', [])
+        headers = [" ".join(str(h).split()) for h in rows[0]] if rows else []
+        return header_row, headers
+
+    probe_res = sheets_service.spreadsheets().values().get(
+        spreadsheetId=spreadsheet_id,
+        range=f"{sheet_name}!1:5"
+    ).execute()
+    probe_rows = probe_res.get('values', [])
+    for idx, row in enumerate(probe_rows, start=1):
+        if len(row) > date_col_idx:
+            cell_text = str(row[date_col_idx]).strip().upper()
+            if cell_text in ("NGÀY", "NGAY", "DATE"):
+                return idx, [" ".join(str(h).split()) for h in row]
+
+    # Fallback: first row with at least 3 non-empty cells
+    for idx, row in enumerate(probe_rows, start=1):
+        non_empty = [c for c in row if str(c).strip()]
+        if len(non_empty) >= 3:
+            return idx, [" ".join(str(h).split()) for h in row]
+
+    if probe_rows:
+        return 1, [" ".join(str(h).split()) for h in probe_rows[0]]
+    return 1, []
+
+
+def _get_available_rooms_data(sheets_service: Any,
+                              spreadsheet_id: str,
+                              sheet_name: str,
+                              start_date: Optional[str] = None,
+                              end_date: Optional[str] = None,
+                              room_code: Optional[str] = None,
+                              only_fully_available: bool = False,
+                              header_row: Optional[int] = None,
+                              date_column: str = "A",
+                              start_column: str = "C") -> Dict[str, Any]:
+    """Preprocess a color-coded schedule sheet and return only compact dates and available rooms."""
+    date_col_letter = date_column.strip().upper()
+    date_col_idx = _letter_to_column_index(date_col_letter)
+
+    # 1. Auto-detect or fetch room headers (text only)
+    detected_header_row, headers = _detect_header_row(
+        sheets_service, spreadsheet_id, sheet_name, date_col_idx, header_row=header_row
+    )
+    if not headers:
+        return {'error': f"No headers found in sheet '{sheet_name}'."}
+
+    # 2. Fetch date column (text only)
+    date_res = sheets_service.spreadsheets().values().get(
+        spreadsheetId=spreadsheet_id,
+        range=f"{sheet_name}!{date_col_letter}:{date_col_letter}"
+    ).execute()
+    date_col_values = date_res.get('values', [])
+
+    row_labels: Dict[int, str] = {}
+    for idx, row_vals in enumerate(date_col_values, start=1):
+        if row_vals and str(row_vals[0]).strip():
+            row_labels[idx] = str(row_vals[0]).strip()
+
+    data_start_row = detected_header_row + 1
+    max_data_row = max(row_labels.keys(), default=0)
+    if max_data_row < data_start_row:
+        return {
+            'sheet': sheet_name,
+            'total_days': 0,
+            'fully_available_count': 0,
+            'fully_available_rooms': 'None',
+            'message': 'No date rows found.'
+        }
+
+    start_dt = _parse_date(start_date) if start_date else None
+    end_dt = _parse_date(end_date) if end_date else None
+    if start_date and start_dt is None:
+        return {'error': f"Invalid start_date format: '{start_date}'. Use DD/MM/YYYY or YYYY-MM-DD."}
+    if end_date and end_dt is None:
+        return {'error': f"Invalid end_date format: '{end_date}'. Use DD/MM/YYYY or YYYY-MM-DD."}
+
+    rows_to_check: List[int] = []
+    for r in sorted(row_labels.keys()):
+        if r < data_start_row:
+            continue
+        if start_dt or end_dt:
+            row_dt = _parse_date(row_labels[r])
+            if row_dt is None:
+                continue
+            if start_dt and row_dt < start_dt:
+                continue
+            if end_dt and row_dt > end_dt:
+                continue
+        rows_to_check.append(r)
+
+    if not rows_to_check:
+        return {
+            'sheet': sheet_name,
+            'total_days': 0,
+            'fully_available_count': 0,
+            'fully_available_rooms': 'None',
+            'message': 'No dates matched the specified range.'
+        }
+
+    # 3. Determine room columns to check
+    min_col = _letter_to_column_index(start_column.strip().upper())
+    col_indices: List[int] = []
+    c = min_col
+    while c < len(headers):
+        if c != date_col_idx and headers[c]:
+            col_indices.append(c)
+        c += 1
+
+    if room_code:
+        needle = room_code.strip().lower()
+        col_indices = [
+            c for c in col_indices
+            if needle in headers[c].lower() or needle == _column_index_to_letter(c).lower()
+        ]
+
+    if not col_indices:
+        return {
+            'sheet': sheet_name,
+            'total_days': len(rows_to_check),
+            'fully_available_count': 0,
+            'fully_available_rooms': 'None',
+            'message': f"No room matched '{room_code}'." if room_code else 'No room columns found.'
+        }
+
+    # 4. Fetch ONLY formattedValue + background color for the minimal bounding box
+    fetch_min_row = min(rows_to_check)
+    fetch_max_row = max(rows_to_check)
+    fetch_min_col = min(col_indices)
+    fetch_max_col = max(col_indices)
+
+    fetch_range = (
+        f"{sheet_name}!"
+        f"{_column_index_to_letter(fetch_min_col)}{fetch_min_row}:"
+        f"{_column_index_to_letter(fetch_max_col)}{fetch_max_row}"
+    )
+
+    grid_result = sheets_service.spreadsheets().get(
+        spreadsheetId=spreadsheet_id,
+        ranges=[fetch_range],
+        includeGridData=True,
+        fields="sheets.data.rowData.values(formattedValue,effectiveFormat(backgroundColor,backgroundColorStyle))"
+    ).execute()
+
+    sheets_data = grid_result.get('sheets', [])
+    row_data_list = []
+    if sheets_data:
+        grid_data = sheets_data[0].get('data', [])
+        if grid_data:
+            row_data_list = grid_data[0].get('rowData', [])
+
+    # 5. Preprocess into compact room availability
+    available_entries: Dict[int, List[tuple[int, str]]] = {c: [] for c in col_indices}
+    for row_num in rows_to_check:
+        row_offset = row_num - fetch_min_row
+        row_values = (
+            row_data_list[row_offset].get('values', [])
+            if row_offset < len(row_data_list)
+            else []
+        )
+        label = row_labels.get(row_num, f"Row {row_num}")
+        for col_idx in col_indices:
+            col_offset = col_idx - fetch_min_col
+            cell = row_values[col_offset] if col_offset < len(row_values) else None
+            if _is_cell_available(cell):
+                available_entries[col_idx].append((row_num, label))
+
+    total_days = len(rows_to_check)
+    fully_available_rooms: List[str] = []
+    partially_available_rooms: Dict[str, List[str]] = {}
+    seen_names: set = set()
+
+    for col_idx in col_indices:
+        entries = available_entries[col_idx]
+        if not entries:
+            continue
+        col_letter = _column_index_to_letter(col_idx)
+        room_name = headers[col_idx]
+        if room_name in seen_names:
+            room_name = f"{room_name} ({col_letter})"
+        seen_names.add(room_name)
+
+        if len(entries) == total_days:
+            fully_available_rooms.append(room_name)
+        elif not only_fully_available:
+            partially_available_rooms[room_name] = _group_consecutive_rows(entries)
+
+    first_label = row_labels.get(rows_to_check[0], f"Row {rows_to_check[0]}")
+    last_label = row_labels.get(rows_to_check[-1], f"Row {rows_to_check[-1]}")
+    date_range_str = first_label if first_label == last_label else f"{first_label} -> {last_label}"
+
+    result: Dict[str, Any] = {
+        'sheet': sheet_name,
+        'date_range': date_range_str,
+        'total_days': total_days,
+        'fully_available_count': len(fully_available_rooms),
+        'fully_available_rooms': ", ".join(fully_available_rooms) if fully_available_rooms else "None",
+    }
+    if not only_fully_available and partially_available_rooms:
+        result['partially_available_count'] = len(partially_available_rooms)
+        result['partially_available_rooms'] = "; ".join(
+            f"{room}: {', '.join(ranges)}"
+            for room, ranges in partially_available_rooms.items()
+        )
+
+    return result
+
+
+@tool(
+    annotations=ToolAnnotations(
+        title="Check Room Availability",
+        readOnlyHint=True,
+    ),
+)
+def check_room_availability(spreadsheet_id: str,
+                            start_date: str,
+                            end_date: str,
+                            sheet: Optional[str] = None,
+                            sheet_gid: Optional[str] = None,
+                            room_code: Optional[str] = None,
+                            only_fully_available: bool = False,
+                            ctx: Context = None) -> Dict[str, Any]:
+    """
+    Check which rooms are available in a Google Sheet schedule for a specific date range.
+    Automatically locates the header row and matching dates on the server, checks cell
+    availability (uncolored and empty cells), and returns only compact room availability.
+
+    Args:
+        spreadsheet_id: The ID of the spreadsheet (found in the URL)
+        start_date: Start date to check (e.g., '01/01/2027', '1/1/2027', or '2027-01-01')
+        end_date: End date to check (e.g., '01/02/2027', '1/2/2027', or '2027-02-01')
+        sheet: Name of the sheet/tab (e.g., '2 PHÒNG NGỦ', '3 PHÒNG NGỦ'). Provide either 'sheet' or 'sheet_gid'.
+        sheet_gid: GID of the sheet ('gid=xxx' in URL). Used if 'sheet' is omitted.
+        room_code: Optional room code / keyword filter (e.g., 'BS1615.03', 'STU')
+        only_fully_available: If True, only returns rooms available for the ENTIRE date range.
+
+    Returns:
+        Compact dictionary containing `fully_available_rooms` and (if any) `partially_available_rooms`.
+    """
+    sheets_service = ctx.request_context.lifespan_context.sheets_service
+
+    sheet_name = sheet
+    if not sheet_name and sheet_gid is not None:
+        sheet_name = _get_sheet_name_by_gid(sheets_service, spreadsheet_id, sheet_gid)
+    if not sheet_name:
+        return {'error': "Must provide a valid 'sheet' name or 'sheet_gid'."}
+
+    return _get_available_rooms_data(
+        sheets_service=sheets_service,
+        spreadsheet_id=spreadsheet_id,
+        sheet_name=sheet_name,
+        start_date=start_date,
+        end_date=end_date,
+        room_code=room_code,
+        only_fully_available=only_fully_available,
+    )
 
 
 @tool(

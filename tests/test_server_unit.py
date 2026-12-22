@@ -642,5 +642,146 @@ class DeferredAuthTests(unittest.TestCase):
             self.assertIsNone(ctx.drive_service)
 
 
+class AvailableRoomsTests(unittest.TestCase):
+    def test_is_cell_uncolored_variants(self):
+        self.assertTrue(server._is_cell_uncolored(None))
+        self.assertTrue(server._is_cell_uncolored({}))
+        self.assertTrue(
+            server._is_cell_uncolored(
+                {"effectiveFormat": {"backgroundColorStyle": {"themeColor": "BACKGROUND"}}}
+            )
+        )
+        self.assertTrue(
+            server._is_cell_uncolored(
+                {"effectiveFormat": {"backgroundColorStyle": {"rgbColor": {"red": 1, "green": 1, "blue": 1}}}}
+            )
+        )
+        self.assertFalse(
+            server._is_cell_uncolored(
+                {"effectiveFormat": {"backgroundColorStyle": {"rgbColor": {"red": 1, "green": 1}}}}
+            )
+        )
+        self.assertFalse(
+            server._is_cell_uncolored(
+                {"effectiveFormat": {"backgroundColorStyle": {"rgbColor": {}}}}
+            )
+        )
+
+    def test_get_available_rooms_splits_full_and_partial_availability(self):
+        svc = RecordingSheetsService()
+        res = svc.spreadsheets_resource
+        # Row 2 header layout (e.g. STUDIO tab)
+        res.values_resource.get_results["Sheet1!1:5"] = {
+            "values": [
+                [""],
+                ["NGÀY", "THỨ", "OS506.01\nSTU", "BS1615.03\n7.5", "OS516.13\n10,0"],
+                ["01/01/2027", "Thứ Sáu"],
+            ]
+        }
+        res.values_resource.get_results["Sheet1!A:A"] = {
+            "values": [
+                [""],
+                ["NGÀY"],
+                ["01/01/2027"],
+                ["02/01/2027"],
+                ["03/01/2027"],
+                ["04/01/2027"],
+            ]
+        }
+
+        white = {"effectiveFormat": {"backgroundColorStyle": {"rgbColor": {"red": 1, "green": 1, "blue": 1}}}}
+        yellow = {"effectiveFormat": {"backgroundColorStyle": {"rgbColor": {"red": 1, "green": 1}}}}
+        white_with_booking = {
+            "formattedValue": "Kim Hương 900",
+            "effectiveFormat": {"backgroundColorStyle": {"rgbColor": {"red": 1, "green": 1, "blue": 1}}},
+        }
+        grid_payload = {
+            "sheets": [
+                {
+                    "data": [
+                        {
+                            "rowData": [
+                                {"values": [yellow, white, white]},               # 02/01/2027
+                                {"values": [yellow, white, white_with_booking]},  # 03/01/2027 (text -> booked)
+                                {"values": [yellow, white, white]},               # 04/01/2027
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }
+
+        def custom_get(**kwargs):
+            res.calls.append(("spreadsheets.get", kwargs))
+            if kwargs.get("includeGridData"):
+                return FakeRequest(grid_payload)
+            return FakeRequest(res.metadata)
+
+        res.get = custom_get
+
+        result = server.check_room_availability(
+            spreadsheet_id="book-1",
+            sheet_gid="123",
+            start_date="2/1/2027",
+            end_date="4/1/2027",
+            ctx=fake_ctx(sheets_service=svc),
+        )
+
+        self.assertEqual(result["sheet"], "Sheet1")
+        self.assertEqual(result["date_range"], "02/01/2027 -> 04/01/2027")
+        self.assertEqual(result["total_days"], 3)
+        self.assertEqual(result["fully_available_count"], 1)
+        self.assertEqual(result["fully_available_rooms"], "BS1615.03 7.5")
+        self.assertEqual(result["partially_available_count"], 1)
+        self.assertEqual(
+            result["partially_available_rooms"],
+            "OS516.13 10,0: 02/01/2027, 04/01/2027",
+        )
+        grid_calls = [kw for name, kw in res.calls if name == "spreadsheets.get" and kw.get("includeGridData")]
+        self.assertEqual(len(grid_calls), 1)
+        self.assertEqual(grid_calls[0]["ranges"], ["Sheet1!C4:E6"])
+        self.assertIn("formattedValue", grid_calls[0]["fields"])
+        self.assertIn("effectiveFormat", grid_calls[0]["fields"])
+
+    def test_get_available_rooms_auto_detects_row1_header_and_room_filter(self):
+        svc = RecordingSheetsService()
+        res = svc.spreadsheets_resource
+        # Row 1 header layout (e.g. "2 PHÒNG NGỦ" / "3 PHÒNG NGỦ" tabs)
+        res.values_resource.get_results["Sheet1!1:5"] = {
+            "values": [
+                ["NGÀY", "THỨ", "OS506.01\nSTU", "BS1615.03\n7.5"],
+                ["02/01/2027", "Thứ Bảy"],
+            ]
+        }
+        res.values_resource.get_results["Sheet1!A:A"] = {
+            "values": [["NGÀY"], ["02/01/2027"], ["03/01/2027"]]
+        }
+        grid_payload = {
+            "sheets": [{"data": [{"rowData": [{"values": [{}]}, {"values": [{}]}]}]}]
+        }
+
+        def custom_get(**kwargs):
+            res.calls.append(("spreadsheets.get", kwargs))
+            return FakeRequest(grid_payload)
+
+        res.get = custom_get
+
+        result = server.check_room_availability(
+            spreadsheet_id="book-1",
+            sheet="Sheet1",
+            start_date="02/01/2027",
+            end_date="03/01/2027",
+            room_code="BS1615",
+            only_fully_available=True,
+            ctx=fake_ctx(sheets_service=svc),
+        )
+
+        self.assertEqual(result["fully_available_count"], 1)
+        self.assertEqual(result["fully_available_rooms"], "BS1615.03 7.5")
+        self.assertNotIn("partially_available_rooms", result)
+        grid_calls = [kw for name, kw in res.calls if name == "spreadsheets.get" and kw.get("includeGridData")]
+        self.assertEqual(grid_calls[0]["ranges"], ["Sheet1!D2:D3"])
+
+
 if __name__ == "__main__":
     unittest.main()
